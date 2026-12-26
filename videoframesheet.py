@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -110,28 +111,49 @@ def engines():
 
 def _run_pipe(args,timeout,cancel=None,max_output=MAX_STDOUT):
     if not 1<=timeout<=90:raise ValueError('Command timeout must be 1–90 seconds')
+    if not isinstance(max_output,int) or max_output<1:raise ValueError('Invalid output bound')
     _cancel(cancel)
     try:
+        # Diagnostics are discarded, not accumulated. Read stdout with a strict
+        # retained-byte cap while the child runs, rather than communicate() and
+        # checking only after a potentially unbounded allocation.
         proc=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                               creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     except OSError as err:raise EngineError('Could not launch the local video tool') from err
+    output=bytearray();overflow=threading.Event();read_error=threading.Event()
+    def reader():
+        try:
+            with proc.stdout as pipe:
+                while True:
+                    remaining=max_output-len(output)
+                    chunk=pipe.read(min(8192,remaining+1))
+                    if not chunk:break
+                    if len(chunk)>remaining:
+                        overflow.set();break
+                    output.extend(chunk)
+        except (OSError,ValueError):
+            read_error.set()
+    read_thread=threading.Thread(target=reader,daemon=True);read_thread.start()
     deadline=time.monotonic()+timeout
     try:
-        while True:
-            _cancel(cancel);wait=min(.25,deadline-time.monotonic())
-            if wait<=0:raise EngineError('Local video command timed out')
-            try:
-                output,_=proc.communicate(timeout=wait);break
-            except subprocess.TimeoutExpired:pass
+        while proc.poll() is None or read_thread.is_alive():
+            _cancel(cancel)
+            if overflow.is_set():raise EngineError('Local video command exceeded bounded output limit')
+            if read_error.is_set():raise EngineError('Could not read local video command output')
+            if time.monotonic()>=deadline:raise EngineError('Local video command timed out')
+            read_thread.join(timeout=.03)
+            if not read_thread.is_alive() and proc.poll() is None:time.sleep(.03)
         _cancel(cancel)
+        if overflow.is_set():raise EngineError('Local video command exceeded bounded output limit')
+        if read_error.is_set():raise EngineError('Could not read local video command output')
         if proc.returncode:raise EngineError(f'Local video command failed (exit {proc.returncode})')
-        if len(output)>max_output:raise EngineError('Local video command exceeded bounded output limit')
-        return output
+        return bytes(output)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            try:proc.communicate(timeout=2)
-            except subprocess.TimeoutExpired:pass
+        if proc.poll() is None:proc.kill()
+        try:proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:pass
+        # Do not signal other processes. Reader is daemonized and owns/closes the pipe.
+        read_thread.join(timeout=2)
 
 
 def _input_options(demuxer):
