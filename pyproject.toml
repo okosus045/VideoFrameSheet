@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "videoframesheet-local"
+version = "0.1.0"
+description = "Local contact sheets of video still frames with bounded FFmpeg sampling and no audio extraction."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["Pillow>=10.4,<14"]
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+videoframesheet = "videoframesheet:main"
+
+[project.gui-scripts]
+videoframesheet-gui = "videoframesheet_gui:launch"
+
+[tool.setuptools]
+py-modules = ["videoframesheet", "videoframesheet_gui"]
