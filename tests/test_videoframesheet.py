@@ -82,15 +82,28 @@ class FrameTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):export_png(sheet,out)
         self.assertEqual(sha(out),before)
     def test_cancel_kills_local_process(self):
-        flag=threading.Event();proc=MagicMock();calls=[];proc.poll.return_value=None
-        def comm(*args,**kwargs):
-            calls.append(1)
-            if len(calls)==1:flag.set();raise subprocess.TimeoutExpired('fixture',.25)
-            return b'',None
-        proc.communicate.side_effect=comm
-        with patch('videoframesheet.subprocess.Popen',return_value=proc):
-            with self.assertRaises(Cancelled):_run_pipe(['fixture'],10,flag.is_set)
-        proc.kill.assert_called_once();self.assertEqual(len(calls),2)
+        flag=threading.Event();captured=[];real_popen=subprocess.Popen
+        def spawn(*args,**kwargs):
+            proc=real_popen(*args,**kwargs);captured.append(proc);return proc
+        timer=threading.Timer(.15,flag.set);timer.start()
+        try:
+            with patch('videoframesheet.subprocess.Popen',side_effect=spawn):
+                with self.assertRaises(Cancelled):
+                    _run_pipe([sys.executable,'-c','import time; time.sleep(20)'],10,flag.is_set)
+            self.assertEqual(len(captured),1);self.assertIsNotNone(captured[0].poll())
+        finally:timer.cancel()
+    def test_output_bound_stops_running_child(self):
+        captured=[];real_popen=subprocess.Popen
+        def spawn(*args,**kwargs):
+            proc=real_popen(*args,**kwargs);captured.append(proc);return proc
+        start=time.monotonic()
+        # The child emits beyond the cap then sleeps. A post-communicate cap
+        # would time out instead of detecting output-overflow promptly.
+        with patch('videoframesheet.subprocess.Popen',side_effect=spawn):
+            with self.assertRaisesRegex(EngineError,'bounded output limit'):
+                _run_pipe([sys.executable,'-c','import sys,time; sys.stdout.buffer.write(b"x"*8192); sys.stdout.flush(); time.sleep(20)'],10,max_output=512)
+        self.assertLess(time.monotonic()-start,5)
+        self.assertEqual(len(captured),1);self.assertIsNotNone(captured[0].poll())
     def test_real_bounded_timeout(self):
         start=time.monotonic()
         with self.assertRaisesRegex(EngineError,'timed out'):_run_pipe([sys.executable,'-c','import time; time.sleep(20)'],1)
